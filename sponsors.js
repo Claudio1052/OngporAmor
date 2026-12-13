@@ -23,7 +23,7 @@ window.AmorSponsors=(()=>{
   const mobileAdmin=node('button',null,'bnav-item');mobileAdmin.id='abnav-patrocinadores';mobileAdmin.type='button';mobileAdmin.setAttribute('aria-label','Patrocinadores');mobileAdmin.innerHTML='<i class="fas fa-award" aria-hidden="true"></i><span>Patrocinadores</span>';mobileAdmin.onclick=()=>task(openAdmin);const adminNav=g('admin-bottom-nav');adminNav?.insertBefore(mobileAdmin,adminNav.lastElementChild);
   const management=node('button','Patrocinadores e valores dos planos','recovery-button');management.type='button';management.onclick=()=>task(openAdmin);document.querySelector('.admin-minimum-summary')?.after(management);
   const back=node('button','Voltar à gestão','sponsor-back');back.type='button';back.onclick=()=>{stop();hooks.showView('view-admin');};view.querySelector('.sponsor-tabs').append(back);back.hidden=true;
-  for(const id of ['view-associado','view-doador']){const b=node('button','Patrocinar com minha empresa','recovery-button');b.type='button';b.onclick=()=>task(()=>begin());g(id)?.querySelector('.privacy-links')?.before(b);}
+  for(const id of ['view-associado','view-doador']){const b=node('button','Patrocinar com minha empresa','recovery-button');b.type='button';b.dataset.startSponsorship='true';b.onclick=()=>task(()=>begin());g(id)?.querySelector('.privacy-links')?.before(b);}
   document.addEventListener('visibilitychange',()=>{if(document.hidden)closeSocket();else if(!stopped)connect();});
  }
  function pressTab(name){for(const [attr,id] of [['data-panel','panel'],['data-own','own']])g('view-patrocinador')?.querySelector('['+attr+']')?.setAttribute('aria-pressed',String(id===name));}
@@ -35,12 +35,30 @@ window.AmorSponsors=(()=>{
  }
  async function loadAssociateAccess(){try{associateAvailable=Boolean(await hooks.hasAssociate?.());}catch{associateAvailable=false;}}
  function show(){hooks.showView('view-patrocinador');g('sponsor-details').hidden=false;g('sponsor-board-region').hidden=false;g('view-patrocinador').querySelector('.member-area-switcher').hidden=!associateAvailable||adminMode;g('view-patrocinador').querySelector('[data-admin]').hidden=!hooks.isAdmin();g('view-patrocinador').querySelector('.sponsor-back').hidden=!hooks.isAdmin();g('view-patrocinador').querySelector('[data-exit]').textContent=user||hooks.isAdmin()?'Sair':'Entrar';stopped=false;connect();}
- async function publicBoard(){if(window.AmorReview?.active){board=await window.AmorReview.gateway('/patrocinadores/painel');renderBoard();return board;}const r=await fetch(API+'/patrocinadores/painel',{signal:AbortSignal.timeout(15000)});const result=await r.json();if(!r.ok)throw Error(result.error);board=result;renderBoard();return board;}
+ async function fetchBoard(){if(window.AmorReview?.active)return window.AmorReview.gateway('/patrocinadores/painel');const r=await fetch(API+'/patrocinadores/painel',{signal:AbortSignal.timeout(15000)});const result=await r.json();if(!r.ok)throw Error(result.error);return result;}
+ async function publicBoard(){board=await fetchBoard();renderBoard();return board;}
  async function openPublic(){adminMode=false;show();g('sponsor-details').replaceChildren();await publicBoard();status('Painel público · logos publicadas após a confirmação da contribuição inicial.');}
  async function route(u){user=u;try{mine=await call('minha-area');}catch{return false;}if(!mine.profile)return false;await loadAssociateAccess();adminMode=false;show();await publicBoard();showOwn();return true;}
- async function begin(){
+ async function begin(focusOwn=false){
   adminMode=false;const session=(await hooks.session())?.session;if(!session){hooks.showView('view-admin-login');hooks.toast('Entre ou crie sua conta para cadastrar o patrocínio.');return;}
   user=session.user||user;mine=await call('minha-area');await loadAssociateAccess();show();await publicBoard();if(mine.profile)showOwn();else showForm();
+  if(focusOwn){pressTab('own');scrollToCard(g('sponsor-details'));}
+ }
+ async function contribution(){
+  const {profile,intents}=await call('minha-area');
+  if(!profile)return null;
+  const now=Date.now(),name=profile.trade_name||'Patrocínio cadastrado';
+  const payment=(intents||[]).find(i=>['created','pending','in_process','authorized'].includes(i.status)&&(Number(i.expires)>now||i.payment_id));
+  if(payment)return {name,amount:AmorDomain.parseMoney(payment.amount),status:'Cobrança pendente'};
+  if(Number(profile.paid_until)>now+7*86400000){
+   const date=new Date(profile.paid_until).toLocaleDateString('pt-BR',{timeZone:'America/Sao_Paulo'});
+   const paid=(intents||[]).find(i=>i.status==='approved');
+   return {name,amount:AmorDomain.parseMoney(paid?.amount),status:'Em dia até '+date};
+  }
+  if(!profile.logo)return {name,amount:null,status:'Aguardando envio da logo'};
+  const {plans}=await fetchBoard();
+  const plan=plans.find(p=>p.id===profile.tier);
+  return {name,amount:AmorDomain.parseMoney(plan?.monthly),status:Number(profile.paid_until)>now?'Renovação disponível':'Cota mensal disponível'};
  }
  async function loadMine(){mine=await call('minha-area');}
  async function refresh(){await publicBoard();if(user&&!adminMode){await loadMine();showOwn();}else if(adminMode)await openAdmin();status('Painel atualizado.');}
@@ -146,5 +164,5 @@ window.AmorSponsors=(()=>{
  function closeSocket(){clearTimeout(reconnect);if(ws){ws.onclose=null;ws.close();ws=null;}}
  function stop(){stopped=true;closeSocket();clearInterval(timer);timer=null;paymentBusy=false;g('sponsor-checkout')?.remove();}
  function reset(){stop();user=null;mine=null;selected=null;adminMode=false;associateAvailable=false;g('view-patrocinador')?.querySelector('.member-area-switcher')?.setAttribute('hidden','');}
- return {install,route,begin,openPublic,openAdmin,stop,reset,normalizeLogo};
+ return {install,route,begin,contribution,openPublic,openAdmin,stop,reset,normalizeLogo};
 })();

@@ -853,7 +853,7 @@ tr:hover td{background:var(--gray-50)}
 }
 
 </style>
-<link rel="stylesheet" href="improvements.css?v=57b1b7bb6923">
+<link rel="stylesheet" href="improvements.css?v=9e227819290a">
 <script src="domain.js?v=4875c5ce46f0"></script>
 </head>
 <body>
@@ -1430,9 +1430,15 @@ tr:hover td{background:var(--gray-50)}
           </div>
           <div class="assoc-card">
             <div class="assoc-card-icon gold"><i class="fas fa-coins"></i></div>
-            <div class="assoc-card-label">Contribuição</div>
+            <div class="assoc-card-label">Mensalidade</div>
             <div class="assoc-card-value" id="assoc-valor">—</div>
             <div class="assoc-card-sub" id="assoc-venc-sub">—</div>
+          </div>
+          <div class="assoc-card" id="assoc-sponsor-card" hidden>
+            <div class="assoc-card-icon gold"><i class="fas fa-award" aria-hidden="true"></i></div>
+            <div class="assoc-card-label">Patrocínio</div>
+            <div class="assoc-card-value" id="assoc-sponsor-value"></div>
+            <div class="assoc-card-sub" id="assoc-sponsor-status"></div>
           </div>
           <div class="assoc-card">
             <div class="assoc-card-icon green"><i class="fas fa-circle-check"></i></div>
@@ -1499,11 +1505,13 @@ tr:hover td{background:var(--gray-50)}
           </div>
         </div>
         <div class="assoc-section-body">
+          <h3 class="assoc-charge-heading">Mensalidade do associado</h3>
           <div class="pay-list" id="assoc-pay-list">
             <div style="text-align:center;padding:2rem;color:var(--gray-400)"><i class="fas fa-spinner fa-spin"></i> Carregando...</div>
           </div>
         </div>
       </div>
+      <section class="assoc-section" id="assoc-sponsor-payments" aria-label="Patrocínio da empresa" hidden></section>
     </div>
 
   </div><!-- /assoc-content -->
@@ -1913,7 +1921,40 @@ tr:hover td{background:var(--gray-50)}
 // ═══════════════════════════════════════════
 const SUPA_URL = window.__APP_CONFIG__.SUPA_URL;
 const SUPA_KEY = window.__APP_CONFIG__.SUPA_KEY;
-const sb = supabase.createClient(SUPA_URL, SUPA_KEY, {auth:{autoRefreshToken:!window.AmorAndroid}});
+const authStorageKey = 'sb-' + new URL(SUPA_URL).hostname.split('.')[0] + '-auth-token';
+const nativeAuth = window.AmorAndroid?.saveAuthSession ? window.AmorAndroid : null;
+const authStorage = nativeAuth ? {
+  getItem(key) {
+    if (key !== authStorageKey) return localStorage.getItem(key);
+    const saved = nativeAuth.readAuthSession();
+    if (saved === null) throw Error('Não foi possível ler a sessão segura.');
+    const legacy = localStorage.getItem(key);
+    if (legacy) {
+      let localSession;
+      try { localSession = JSON.parse(legacy); } catch { localStorage.removeItem(key); }
+      if (localSession?.access_token && localSession.refresh_token &&
+          localSession.expires_at > (JSON.parse(saved)?.expires_at || 0)) {
+        this.setItem(key, legacy);
+        return legacy;
+      }
+    }
+    if (saved !== 'null') {
+      if (legacy) localStorage.removeItem(key);
+      return saved;
+    }
+    return null;
+  },
+  setItem(key, value) {
+    if (key !== authStorageKey) return localStorage.setItem(key, value);
+    if (!nativeAuth.saveAuthSession(value)) throw Error('Não foi possível guardar a sessão segura.');
+    localStorage.removeItem(key);
+  },
+  removeItem(key) {
+    localStorage.removeItem(key);
+    if (key === authStorageKey) nativeAuth.clear();
+  },
+} : undefined;
+const sb = supabase.createClient(SUPA_URL, SUPA_KEY, {auth:{persistSession:true,storage:authStorage}});
 const g = id => document.getElementById(id);
 
 // ═══════════════════════════════════════════
@@ -3091,7 +3132,7 @@ document.addEventListener('visibilitychange', () => {
 });
 </script>
 <script src="review-workspace.js?v=3f8954ca35aa"></script>
-<script src="sponsors.js?v=c95a79bcf86e"></script>
-<script src="app.js?v=6eaf532a5e61"></script>
+<script src="sponsors.js?v=0b5d2a27c6da"></script>
+<script src="app.js?v=093adc1e24b3"></script>
 </body>
 </html>

@@ -4,6 +4,7 @@ const AmorApp=(()=>{
   let currentUser=null, admin=false, timer=null, refreshing=false, requestedPayments=false;
   let lastReconcile=0,reconciling=null;
   let startup=Promise.resolve(),emailAccessActive=false,emailAccessVersion=0,closeEmailAccess=null;
+  let restoringSession=null,associateSponsorRequest=0;
   let reminderPromptOffered=false;
   let contributionSettings={minimum_associado:30,version:0},contributionSettingsReady=false;
   const pending=new Set();
@@ -68,7 +69,7 @@ const AmorApp=(()=>{
     await window.AmorReview?.activate(currentUser,sb,async()=>{pararPolling();associadoLogado=null;doadorLogado=null;fichaAssociado=null;fichaDoador=null;reminderPromptOffered=false;lastReconcile=0;await route();});
     if(wasReview||window.AmorReview?.active){contributionSettingsReady=false;await loadContributionSettings();}admin=await isAdmin();
     if(admin)return openAdmin();
-    if(window.AmorSponsors&&await window.AmorSponsors.route(currentUser)){await syncNative();return;}
+    if(window.AmorSponsors&&!(requestedPayments&&await myAssociate(currentUser))&&await window.AmorSponsors.route(currentUser)){await syncNative();return;}
     const donor=await checked(sb.from('doadores').select('*').ilike('email',currentUser.email.replace(/[%_\\]/g,'\\$&')).limit(2));
     if(donor?.length>1)throw Error('Cadastro duplicado: revisão necessária');
     if(donor?.length){doadorLogado=safeSession(currentUser);associadoLogado=null;await carregarDadosDoador();showView('view-doador');}
@@ -102,32 +103,61 @@ const AmorApp=(()=>{
   });}
   async function logout(){
     if(!confirm('Deseja sair do aplicativo?'))return;
+    try{await sb.auth.signOut({scope:'local'});}finally{
+      if(window.AmorAndroid&&(!nativeAuth||nativeAuth.readAuthSession()!=='null'))AmorAndroid.clear();
+      localStorage.removeItem(authStorageKey);
+      resetSessionView();
+    }
+  }
+  function resetSessionView(){
     window.AmorSponsors?.reset();
     window.AmorReview?.disable();reminderPromptOffered=false;g('reminder-prompt')?.remove();
-    pararPolling();lastReconcile=0;currentUser=null;admin=false;associadoLogado=null;doadorLogado=null;fichaAssociado=null;fichaDoador=null;pagamentosAssociado=[];pagamentosDoador=[];
-    if(window.AmorAndroid)AmorAndroid.clear();
+    pararPolling();lastReconcile=0;requestedPayments=false;currentUser=null;admin=false;associadoLogado=null;doadorLogado=null;fichaAssociado=null;fichaDoador=null;pagamentosAssociado=[];pagamentosDoador=[];
+    associateSponsorRequest++;renderAssociateSponsor(null);
     for(const key of ['assoc_sessao','doador_sessao','assoc_ultima_aba'])localStorage.removeItem(key);
-    await sb.auth.signOut({scope:'local'});showView('view-admin-login');switchLoginTab('tab-login');
+    showView('view-admin-login');switchLoginTab('tab-login');showSessionRestore(null);
     history.replaceState({},'',location.pathname);
   }
+  function showSessionRestore(message,allowRetry=false){
+    const panel=g('session-restore');
+    if(!panel)return;
+    panel.hidden=!message;
+    panel.querySelector('[role=status]').textContent=message||'';
+    panel.querySelector('.session-restore-actions').hidden=!allowRetry;
+    g('view-admin-login').querySelector('.login-card').hidden=Boolean(message);
+  }
   async function checkAdminMode(){
-    for(const key of ['assoc_sessao','doador_sessao'])localStorage.removeItem(key);
-    showView('view-admin-login');
-    const session=await checked(sb.auth.getSession());
-    if(session.session){try{await route();}catch(e){fail(e);}}
+    if(restoringSession)return restoringSession;
+    restoringSession=(async()=>{
+      showSessionRestore('Restaurando seu acesso…');
+      try{
+        const {session}=await checked(sb.auth.getSession());
+        if(session)await route();
+        else showView('view-admin-login');
+        showSessionRestore(null);
+      }catch{
+        currentUser=null;
+        showView('view-admin-login');
+        showSessionRestore(navigator.onLine?'Não foi possível abrir sua conta agora. Tente novamente.':'Sem conexão para abrir sua conta. Reconecte-se para continuar.',true);
+      }
+    })().finally(()=>{restoringSession=null;});
+    return restoringSession;
   }
   async function ensure(){return checked(sb.rpc('amor_ensure_my_contributions'));}
   async function carregarDadosAssociado(){
-    if(!associadoLogado)return;
-    const rows=await checked(sb.from('associados').select('*').ilike('email',associadoLogado.email.replace(/[%_\\]/g,'\\$&')).limit(2));
+    const login=associadoLogado;if(!login)return;
+    const rows=await checked(sb.from('associados').select('*').ilike('email',login.email.replace(/[%_\\]/g,'\\$&')).limit(2));
     if(rows.length>1)throw Error('Mais de uma ficha: revisão administrativa necessária');
-    fichaAssociado=rows[0]||null;pagamentosAssociado=[];
-    if(fichaAssociado){await ensure();pagamentosAssociado=await _buscarTodosPagamentosAssociado();}
-    renderAreaAssociado();await syncNative();
+    if(login!==associadoLogado)return;
+    const profile=rows[0]||null;let payments=[];
+    if(profile){await ensure();if(login!==associadoLogado)return;payments=await _buscarTodosPagamentosAssociado(profile.id);}
+    if(login!==associadoLogado)return;
+    fichaAssociado=profile;pagamentosAssociado=payments;
+    renderAreaAssociado();loadAssociateSponsor();await syncNative();
   }
-  async function _buscarTodosPagamentosAssociado(){
-    if(!fichaAssociado)return [];
-    return D.canonical(await pages('pagamentos','*',q=>q.eq('associado_id',fichaAssociado.id)));
+  async function _buscarTodosPagamentosAssociado(id=fichaAssociado?.id){
+    if(!id)return [];
+    return D.canonical(await pages('pagamentos','*',q=>q.eq('associado_id',id)));
   }
   async function carregarDadosDoador(){
     if(!doadorLogado)return;
@@ -359,11 +389,54 @@ const AmorApp=(()=>{
       box.append(el);
     }
   }
+  function renderAssociateSponsor(contribution,error=false){
+    const card=g('assoc-sponsor-card'),panel=g('assoc-sponsor-payments');
+    const signup=g('view-associado').querySelector('[data-start-sponsorship]');
+    if(signup)signup.hidden=Boolean(contribution)||error;
+    card.hidden=!contribution;panel.hidden=!contribution&&!error;panel.replaceChildren();
+    if(panel.hidden)return;
+    const section=document.createElement('div');section.className='assoc-section-body';
+    const heading=document.createElement('h3');heading.className='assoc-charge-heading';heading.textContent='Patrocínio da empresa';
+    section.append(heading);
+    const details=document.createElement('p');
+    if(error){
+      details.textContent='Não foi possível consultar o patrocínio. Toque em Atualizar para tentar novamente.';
+    }else{
+      const {name,amount,status}=contribution;
+      g('assoc-sponsor-value').textContent=amount===null?status:money(amount);
+      g('assoc-sponsor-status').textContent=amount===null?name:status;
+      details.textContent=[name,amount===null?null:money(amount),status].filter(Boolean).join(' · ');
+    }
+    section.append(details);
+    if(contribution){
+      const button=document.createElement('button');button.type='button';button.className='btn-mp-pagar';
+      button.textContent='Abrir meu patrocínio';
+      button.onclick=()=>busy('assoc-open-sponsor',async()=>{
+        button.disabled=true;
+        try{await window.AmorSponsors.begin(true);}finally{button.disabled=false;}
+      });
+      section.append(button);
+    }
+    panel.append(section);
+  }
+  async function loadAssociateSponsor(){
+    const account=currentUser?.id,profile=fichaAssociado?.id,request=++associateSponsorRequest;
+    if(!account||!profile||!window.AmorSponsors?.contribution){renderAssociateSponsor(null);return;}
+    const isCurrent=()=>request===associateSponsorRequest&&currentUser?.id===account&&fichaAssociado?.id===profile;
+    try{
+      const contribution=await window.AmorSponsors.contribution();
+      if(isCurrent())renderAssociateSponsor(contribution);
+    }catch{
+      if(isCurrent())renderAssociateSponsor(null,true);
+    }
+  }
   async function syncNative(){
     if(!window.AmorAndroid)return;
-    const {session}=await checked(sb.auth.getSession());if(!session)return;
-    const snapshot=await checked(sb.rpc('amor_reminder_snapshot'));
-    AmorAndroid.sync(JSON.stringify({snapshot,user_id:session.user?.id,access_token:session.access_token,refresh_token:session.refresh_token,expires_at:session.expires_at}));
+    try{
+      const {session}=await checked(sb.auth.getSession());if(!session)return;
+      const snapshot=await checked(sb.rpc('amor_reminder_snapshot'));
+      AmorAndroid.sync(JSON.stringify({snapshot,access_token:session.access_token}));
+    }catch{/* A falha dos lembretes não interrompe a sessão. */}
   }
   async function refresh(){
     if(refreshing||document.hidden||!navigator.onLine)return;refreshing=true;
@@ -398,10 +471,8 @@ const AmorApp=(()=>{
   function notificationStateChanged(){
     const state=reminderState();
     for(const card of document.querySelectorAll('[data-reminder-control]')){
-      const status=card.querySelector('[role=status]');status.textContent=state.enabled?'Lembretes ativados neste celular.':'Ative para receber os lembretes neste celular.';
-      if(state.enabled&&state.push_status)status.textContent+=' '+state.push_status;
+      const status=card.querySelector('[role=status]');status.textContent=state.enabled?'Ativadas':'Desativadas';
       card.querySelector('[data-enable]').hidden=state.enabled;card.querySelector('[data-disable]').hidden=!state.enabled;
-      for(const b of card.querySelectorAll('[data-test-push],[data-test-local]'))b.hidden=!state.enabled;
     }
     const prompt=g('reminder-prompt');if(prompt){if(state.enabled)prompt.remove();else prompt.querySelector('[role=status]').textContent='Se a permissão não aparecer, toque em Ativar para abrir os ajustes de notificações do celular.';}
   }
@@ -416,7 +487,6 @@ const AmorApp=(()=>{
     overlay.addEventListener('keydown',event=>{if(event.key==='Escape')overlay.remove();});
     document.body.append(overlay);overlay.querySelector('[data-activate]').focus?.();
   }
-  async function restoreNative(native){if(emailAccessActive||!native?.refresh_token)return;const {session}=await checked(sb.auth.getSession());if(!emailAccessActive&&(!session||native.expires_at>session.expires_at))await checked(sb.auth.setSession({access_token:native.access_token,refresh_token:native.refresh_token}));}
   async function openEmailAccess(payload){
     if(!window.AmorAndroid||!payload||!['email','recovery'].includes(payload.type)||!/^[A-Za-z0-9_-]{20,512}$/.test(payload.token_hash||''))return false;
     const version=++emailAccessVersion;closeEmailAccess?.();emailAccessActive=true;
@@ -468,7 +538,7 @@ const AmorApp=(()=>{
     loadContributionSettings().catch(()=>{if(!contributionSettingsReady)for(const label of document.querySelectorAll('[data-minimum-associado]'))label.textContent='Indisponível';});
     const banner=document.createElement('div');banner.className='app-network';banner.setAttribute('role','status');banner.id='network-status';document.body.prepend(banner);
     function network(){banner.hidden=navigator.onLine;banner.textContent='Você está sem internet. Os lembretes continuam no Android. Pagamentos e atualizações precisam de conexão.';}
-    addEventListener('online',()=>{network();refresh().catch(fail);});addEventListener('offline',network);network();
+    addEventListener('online',()=>{network();resume().catch(fail);});addEventListener('offline',network);network();
     for(const input of document.querySelectorAll('input,select,textarea')){const label=input.closest('.field')?.querySelector('label');if(label&&input.id)label.setAttribute('for',input.id);}
     for(const b of document.querySelectorAll('.btn-eye')){b.tabIndex=0;b.setAttribute('aria-label','Mostrar ou ocultar senha');}
     for(const id of ['inp-cpf','inp-cep','inp-nasc','edit-cpf']){const input=g(id);if(input)input.inputMode='numeric';}
@@ -485,19 +555,20 @@ const AmorApp=(()=>{
     document.querySelector('.login-card-top-sub').textContent='Seu apoio transforma vidas. Entre para acompanhar.';
     const recovery=document.createElement('button');recovery.className='recovery-button';recovery.textContent='Esqueci minha senha';recovery.onclick=recover;g('btn-assoc-login').after(recovery);
     const activate=document.createElement('p');activate.className='login-hint';activate.textContent='Já contribuía antes? Ative seu acesso em Criar Conta com o mesmo e-mail. Confirme o e-mail para reencontrar seu histórico.';g('tab-login').append(activate);
-    for(const id of ['view-associado','view-doador']){
-      const card=document.createElement('section');card.className='reminder-control';card.innerHTML='<strong>Lembretes de contribuição</strong><p>Um aviso por dia perto das 9h (Brasília), a partir de três dias antes do vencimento. Após o pagamento confirmado e sincronizado, os avisos param. Sem internet, vale a última atualização disponível.</p>';
-      if(window.AmorAndroid){card.dataset.reminderControl='true';const status=document.createElement('p');status.setAttribute('role','status');card.append(status);const b=document.createElement('button');b.dataset.enable='true';b.textContent='Ativar notificações';b.onclick=activateReminders;card.append(b);const off=document.createElement('button');off.dataset.disable='true';off.textContent='Desativar';off.onclick=()=>{AmorAndroid.disableNotifications();notificationStateChanged();};card.append(off);}
-      if(window.AmorAndroid?.testPushNotification){for(const [attr,label,fn] of [['testPush','Testar push neste celular',()=>AmorAndroid.testPushNotification()],['testLocal','Testar aviso local',()=>AmorAndroid.testLocalNotification()]]){const b=document.createElement('button');b.dataset[attr]='true';b.textContent=label;b.onclick=()=>{fn();toast(attr==='testPush'?'Teste solicitado ao servidor. Confira a notificação e o status nesta área.':'Teste local solicitado. Confira as notificações do celular.');};card.append(b);}}
-      if(!window.AmorAndroid){
-        card.insertAdjacentHTML('beforeend','<p>Ative as notificações no APK Android para receber os avisos com o aplicativo fechado.</p>');
-        const status=document.createElement('p');status.setAttribute('role','status');status.setAttribute('aria-live','polite');card.append(status);
-        const button=document.createElement('button');button.type='button';button.dataset.testOwnPush='true';button.textContent='Testar notificação no meu celular';
-        button.onclick=()=>busy('push-self-send',async()=>{button.disabled=true;status.textContent='Consultando os celulares desta conta…';try{const result=await gateway('/push/testar',{});status.textContent=result.accepted>0?'Teste aceito pelo serviço de entrega para '+result.accepted+' aparelho(s). Confira a notificação no celular.':'Nenhum envio foi aceito. Confira a conexão e ative novamente as notificações no APK.';}catch(error){status.textContent=error.message||'Não foi possível enviar o teste.';}finally{button.disabled=false;}});card.append(button);
+    const restore=document.createElement('section');restore.className='session-restore assoc-section';restore.id='session-restore';restore.hidden=true;
+    restore.innerHTML='<div class="assoc-section-body"><p role="status"></p><div class="session-restore-actions" hidden><button class="btn-next" type="button" data-retry>Tentar novamente</button><button class="recovery-button" type="button" data-exit>Sair da conta</button></div></div>';
+    restore.querySelector('[data-retry]').onclick=checkAdminMode;restore.querySelector('[data-exit]').onclick=logout;
+    g('view-admin-login').querySelector('.login-card').after(restore);
+    if(window.AmorAndroid){
+      for(const id of ['view-associado','view-doador']){
+        const card=document.createElement('section');card.className='reminder-control';card.dataset.reminderControl='true';
+        card.innerHTML='<strong>Notificações</strong><p role="status"></p><button type="button" data-enable>Ativar notificações</button><button type="button" data-disable>Desativar notificações</button>';
+        card.querySelector('[data-enable]').onclick=activateReminders;
+        card.querySelector('[data-disable]').onclick=()=>{AmorAndroid.disableNotifications();notificationStateChanged();};
+        g(id).querySelector('.privacy-links').before(card);
       }
-      const footer=[...g(id).children].find(el=>el.classList.contains('privacy-links')||el.classList.contains('recovery-button'));if(footer)footer.before(card);else g(id).append(card);
+      notificationStateChanged();
     }
-    if(window.AmorAndroid)notificationStateChanged();
     const composer=document.createElement('section');composer.className='reminder-control push-composer';composer.id='push-composer';
     composer.innerHTML='<h3>Avisos aos usuários</h3><p>Escolha um modelo e envie para os celulares de uma conta que ativou as notificações. Os lembretes automáticos continuam uma vez ao dia, perto das 9h de Brasília. O agradecimento por pagamento é enviado após a confirmação.</p><button type="button" data-load-models>Preparar aviso</button><div data-compose hidden><label for="push-recipient">E-mail do usuário</label><input id="push-recipient" class="fi" type="email" autocomplete="off"><label for="push-template">Tipo de aviso</label><select id="push-template" class="fi"></select><div class="push-message-preview" aria-label="Prévia da notificação"><small>ONG POR AMOR</small><strong data-title></strong><p data-body></p></div><p data-rule></p><div class="push-composer-actions"><button type="button" data-preview>Conferir destinatário</button><button type="button" data-send disabled>Enviar para o celular</button></div></div><p role="status" aria-live="polite"></p>';
     const compose=composer.querySelector('[data-compose]'),recipient=composer.querySelector('input'),select=composer.querySelector('select'),preview=composer.querySelector('[data-preview]'),sendButton=composer.querySelector('[data-send]'),loadModels=composer.querySelector('[data-load-models]'),composerStatus=composer.querySelector('[role=status]');let models=[],prepared=null,working=false;
@@ -513,16 +584,14 @@ const AmorApp=(()=>{
     sendButton.onclick=()=>busy('push-managed-send',async()=>{if(!admin||working||!prepared)return;lockComposer(true);composerStatus.textContent='Enviando o aviso…';try{const result=await gateway('/push/admin/enviar',prepared);composerStatus.textContent=result.accepted>0?'Aviso aceito pelo serviço para '+result.accepted+' aparelho(s). O recebimento depende da conexão e das notificações ativadas.':result.skipped>0?'O limite de avisos de hoje já foi utilizado ou o aparelho foi desvinculado. Nenhum novo envio foi feito.':'Nenhum envio foi aceito. Confira se o usuário precisa atualizar o APK ou reativar as notificações.';if(result.failed||result.expired)composerStatus.textContent+=' Não foi possível encaminhar para '+(Number(result.failed||0)+Number(result.expired||0))+' aparelho(s).';prepared=null;}catch(error){composerStatus.textContent=error.message||'Não foi possível confirmar o envio. Confira antes de tentar novamente.';}finally{lockComposer(false);}});g('tab-financeiro')?.append(composer);
     const pushAdmin=document.createElement('section');pushAdmin.className='reminder-control';pushAdmin.innerHTML='<h3>Teste de notificação</h3><p>Envie um teste aos aparelhos que ativaram notificações nesta conta. O aceite do provedor não confirma a exibição no celular.</p><label for="push-admin-email">E-mail da conta</label><input id="push-admin-email" class="fi" type="email" autocomplete="off"><button type="button">Enviar notificação de teste</button><p role="status" aria-live="polite"></p>';
     pushAdmin.querySelector('button').onclick=()=>busy('push-admin-send',async()=>{if(!admin)return;const input=pushAdmin.querySelector('input'),status=pushAdmin.querySelector('[role=status]');if(!input.value.trim()||!input.checkValidity())return status.textContent='Informe um e-mail válido.';const b=pushAdmin.querySelector('button');b.disabled=true;try{const r=await gateway('/push/admin/testar',{email:input.value.trim()});status.textContent=r.accepted>0?'Teste aceito pelo serviço de entrega para '+r.accepted+' aparelho(s). Confira o recebimento no celular.':'Nenhum envio foi aceito. Confira o registro e a conexão dos aparelhos.';}catch(e){status.textContent=e.message||'Não foi possível enviar o teste.';}finally{b.disabled=false;}});g('tab-financeiro')?.append(pushAdmin);
-    document.addEventListener('visibilitychange',()=>{if(document.hidden){pararPolling();if(window.AmorAndroid)sb.auth.stopAutoRefresh();}else{(async()=>{if(window.AmorAndroid){await restoreNative(JSON.parse(AmorAndroid.getSession()||'null'));sb.auth.startAutoRefresh();}await refresh();iniciarPolling();})().catch(fail);}});
-    sb.auth.onAuthStateChange((event)=>{if(event==='PASSWORD_RECOVERY')showRecovery();if(event==='SIGNED_OUT'){window.AmorReview?.disable();currentUser=null;pararPolling();if(window.AmorAndroid)AmorAndroid.clear();}if(event==='TOKEN_REFRESHED')setTimeout(()=>syncNative().catch(()=>{}),0);});
-    startup=(async()=>{
-      if(window.AmorAndroid){
-        const native=JSON.parse(AmorAndroid.getSession()||'null');
-        if(native?.refresh_token)await checked(sb.auth.setSession({access_token:native.access_token,refresh_token:native.refresh_token}));
-        sb.auth.startAutoRefresh();
-      }
-      await checkAdminMode();
-    })().catch(fail);
+    document.addEventListener('visibilitychange',()=>{if(document.hidden)pararPolling();else resume().catch(fail);});
+    sb.auth.onAuthStateChange((event)=>{if(event==='PASSWORD_RECOVERY')showRecovery();if(event==='SIGNED_OUT'&&currentUser)resetSessionView();if(event==='TOKEN_REFRESHED')setTimeout(syncNative,0);});
+    startup=checkAdminMode();
+  }
+  async function resume(){
+    if(emailAccessActive)return;
+    if(!currentUser&&!g('session-restore').hidden)await checkAdminMode();
+    await refresh();iniciarPolling();
   }
   const api={doAssocLogin,doCadastro,doLogin,doLogout:logout,doAssocLogout:logout,doDoadorLogout:logout,checkAdminMode,carregarDadosAssociado,carregarDadosDoador,_buscarTodosPagamentosAssociado,_buscarPagamentosDoador,_garantirPagamentosPendentes:ensure,_garantirPagamentosDoadorPendentes:ensure,submitForm,submitDonorForm,loadAssociados,loadDoadores,saveEdit,iniciarPolling,pararPolling,loadMPFinanceiro,
     renderPagamentosAssociado:()=>renderPayments('associado'),renderPagamentosDoador:()=>renderPayments('doador'),renderTable:()=>renderPeople('associado'),renderDoadores:()=>renderPeople('doador'),updateKPIs,renderPendencias,printAssociado:printProfile,printFichaEmBranco:printBlank,printTable:printCurrent,
@@ -533,12 +602,11 @@ const AmorApp=(()=>{
     pagarAssinaturaMP:()=>toast('Use o pagamento por contribuição. A cobrança automática será disponibilizada após a validação da integração.'),
     criarPagamentoMP:()=>toast('Abra seu extrato para escolher a contribuição.'),checkDoadorLogin:async()=>false,
     sincronizarPagamentosAssociado:sincronizar,sincronizarPagamentosDoador:sincronizar,forceSincronizacaoTotal:sincronizar,
-    sincronizarPagamentosMP:async()=>{},sincronizarMPBackground:async()=>{},refresh,syncNative,openPayments,openAssociateArea,restoreNative,openEmailAccess,maybeOfferReminders,notificationStateChanged,minimumContribution:()=>contributionSettings.minimum_associado,loadContributionSettings,openMinimumSettings,back,init};
+    sincronizarPagamentosMP:async()=>{},sincronizarMPBackground:async()=>{},refresh,syncNative,openPayments,openAssociateArea,openEmailAccess,maybeOfferReminders,notificationStateChanged,minimumContribution:()=>contributionSettings.minimum_associado,loadContributionSettings,openMinimumSettings,back,init};
   return api;
 })();
 window.AmorApp=AmorApp;
 window.amorOpenPayments=AmorApp.openPayments;
-window.amorRestoreNativeSession=AmorApp.restoreNative;
 window.amorOpenEmailAccess=AmorApp.openEmailAccess;
 window.amorNotificationStateChanged=AmorApp.notificationStateChanged;
 AmorApp.init();

@@ -298,3 +298,9 @@ button:disabled{opacity:.65;cursor:wait}
 }
 .table-pagination[hidden]{display:none}
 .pay-item>div>p{font-size:.8rem;color:#52677a;margin-top:2px}
+.assoc-charge-heading{margin:0 0 .75rem;font-size:1rem;color:var(--navy)}
+#assoc-sponsor-payments .assoc-section-body>p{margin:0 0 .75rem;overflow-wrap:anywhere}
+#assoc-sponsor-payments .btn-mp-pagar,.session-restore button,[data-reminder-control] button{min-height:48px}
+.session-restore{width:min(100%,28rem);margin:1rem auto}
+.session-restore-actions{display:flex;align-items:center;flex-wrap:wrap;gap:.75rem;margin-top:1rem}
+#assoc-sponsor-card[hidden],#assoc-sponsor-payments[hidden],.session-restore[hidden],.session-restore-actions[hidden],#view-admin-login .login-card[hidden],[data-reminder-control] button[hidden],[data-start-sponsorship][hidden]{display:none}
