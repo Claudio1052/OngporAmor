@@ -1,0 +1,24 @@
+{
+  "id": "./",
+  "name": "ONG Por Amor",
+  "short_name": "ONG Por Amor",
+  "lang": "pt-BR",
+  "description": "Acompanhe seu cadastro e suas contribuições da ONG Por Amor.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#0b1f31",
+  "background_color": "#f7f9fb",
+  "icons": [
+    {
+      "src": "assets/app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "assets/app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}
